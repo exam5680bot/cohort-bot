@@ -7,6 +7,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .dbconn import connect_sqlite
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   user_id INTEGER PRIMARY KEY,
@@ -96,9 +98,33 @@ CREATE TABLE IF NOT EXISTS answers(
 CREATE INDEX IF NOT EXISTS idx_answers_attempt ON answers(attempt_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_quiz ON attempts(quiz_id);
 CREATE INDEX IF NOT EXISTS idx_questions_quiz ON questions(quiz_id);
+CREATE TABLE IF NOT EXISTS sessions(
+  user_id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}',
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_restore(
+  user_id INTEGER PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
 """
 
 STATUS_LABELS = {"draft": "مسودة", "published": "منشور", "closed": "مقفول"}
+
+# الجداول اللي بتتحفظ في النسخة المحمولة (الجلسات المؤقتة مش جزء من البيانات).
+DUMP_TABLES = (
+    "users",
+    "settings",
+    "invites",
+    "subjects",
+    "files",
+    "quizzes",
+    "questions",
+    "attempts",
+    "answers",
+)
 
 
 def _row(row) -> dict | None:
@@ -106,18 +132,28 @@ def _row(row) -> dict | None:
 
 
 class Database:
-    """غلاف بسيط حوالين sqlite3. كل الدوال بتشتغل على اتصال واحد."""
+    """غلاف بسيط حوالين اتصال قاعدة البيانات. كل الدوال بتشتغل على اتصال واحد.
 
-    def __init__(self, path: str | Path):
-        self.path = str(path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
+    بيشتغل بملف SQLite محلي، أو باتصال Turso بعيد (شوف dbconn.py).
+    """
+
+    def __init__(self, path: str | Path | None = None, conn=None):
+        if conn is None:
+            self.path = str(path or "data/bot.sqlite3")
+            if self.path != ":memory:":
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            conn = connect_sqlite(self.path)
+        else:
+            self.path = str(getattr(conn, "path", "remote"))
+        self.conn = conn
+        self.remote = bool(getattr(conn, "is_remote", False))
         self.conn.executescript(SCHEMA)
         self.conn.commit()
+
+    @property
+    def is_file_backed(self) -> bool:
+        """True لو البيانات في ملف نقدر ناخد منه نسخة مباشرة (SQLite محلي)."""
+        return not self.remote and self.path != ":memory:"
 
     def close(self) -> None:
         self.conn.close()
@@ -597,9 +633,64 @@ class Database:
         ).fetchone()
         return int(row["c"])
 
+    # ---------------- sessions (حالة المحادثة بين الطلبات) ----------------
+    def get_session(self, user_id: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT name, data FROM sessions WHERE user_id=?", (user_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["data"] or "{}")
+        except (TypeError, ValueError):
+            data = {}
+        return {"name": row["name"], "data": data}
+
+    def set_session(self, user_id: int, name: str, data: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO sessions(user_id, name, data, updated_at) VALUES(?,?,?,?)"
+            " ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,"
+            " data=excluded.data, updated_at=excluded.updated_at",
+            (user_id, name, json.dumps(data, ensure_ascii=False), time.time()),
+        )
+        self.conn.commit()
+
+    def delete_session(self, user_id: int) -> None:
+        self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        self.conn.commit()
+
+    def clear_sessions(self) -> None:
+        self.conn.execute("DELETE FROM sessions")
+        self.conn.commit()
+
+    # ---------------- استرجاع معلّق (الملف اللي المشرف بعته) ----------------
+    def save_pending_restore(self, user_id: int, payload: str) -> None:
+        self.conn.execute(
+            "INSERT INTO pending_restore(user_id, payload, updated_at) VALUES(?,?,?)"
+            " ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload,"
+            " updated_at=excluded.updated_at",
+            (user_id, payload, time.time()),
+        )
+        self.conn.commit()
+
+    def load_pending_restore(self, user_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT payload FROM pending_restore WHERE user_id=?", (user_id,)
+        ).fetchone()
+        return row["payload"] if row else None
+
+    def clear_pending_restore(self, user_id: int | None = None) -> None:
+        if user_id is None:
+            self.conn.execute("DELETE FROM pending_restore")
+        else:
+            self.conn.execute("DELETE FROM pending_restore WHERE user_id=?", (user_id,))
+        self.conn.commit()
+
     # ---------------- backup / restore ----------------
     def snapshot(self, dest: str | Path) -> Path:
         """نسخة متسقة من قاعدة البيانات (بتشتغل حتى مع WAL)."""
+        if self.remote:
+            raise ValueError("نسخة الملف مش متاحة في وضع Turso — استخدم dump_tables().")
         target_path = Path(dest)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         if target_path.exists():
@@ -613,6 +704,8 @@ class Database:
 
     def replace_from(self, candidate: str | Path) -> None:
         """بيستبدل قاعدة البيانات الحالية بملف تاني (بعد ما يتفحص برّه)."""
+        if self.remote:
+            raise ValueError("الاسترجاع من ملف SQLite مش متاح في وضع Turso — استخدم دفعة JSON.")
         if self.path == ":memory:":
             raise ValueError("الاسترجاع مش متاح لما قاعدة البيانات في الذاكرة.")
         candidate_path = Path(candidate)
@@ -641,6 +734,39 @@ class Database:
             "files": int(self.conn.execute("SELECT COUNT(*) AS c FROM files").fetchone()["c"]),
             "invites": int(self.conn.execute("SELECT COUNT(*) AS c FROM invites").fetchone()["c"]),
         }
+
+    # --------------- نسخة محمولة (JSON) — بتشتغل في الوضعين ----------------
+    def dump_tables(self, tables: tuple[str, ...] = DUMP_TABLES) -> dict[str, list[dict]]:
+        """كل صفوف الجداول كقواميس، جاهزة تتحول JSON."""
+        out: dict[str, list[dict]] = {}
+        for table in tables:
+            try:
+                rows = self.conn.execute(f"SELECT * FROM {table}").fetchall()
+            except Exception:  # noqa: BLE001 - جدول مش موجود في نسخة قديمة
+                rows = []
+            out[table] = [dict(row) for row in rows]
+        return out
+
+    def restore_tables(self, data: dict[str, list[dict]]) -> None:
+        """بيفضي جداول البيانات ويحط اللي في النسخة مكانها."""
+        for table in reversed(DUMP_TABLES):
+            self.conn.execute(f"DELETE FROM {table}")
+        self.conn.commit()
+        for table in DUMP_TABLES:
+            rows = data.get(table) or []
+            if not rows:
+                continue
+            columns = list(rows[0].keys())
+            marks = ",".join("?" for _ in columns)
+            sql = f"INSERT INTO {table}({','.join(columns)}) VALUES({marks})"
+            payload = [tuple(row.get(column) for column in columns) for row in rows]
+            executemany = getattr(self.conn, "executemany", None)
+            if executemany is not None:
+                executemany(sql, payload)
+            else:
+                for item in payload:
+                    self.conn.execute(sql, item)
+            self.conn.commit()
 
     def answers_by_attempt(self, attempt_ids: list[int]) -> dict[int, list[dict]]:
         if not attempt_ids:

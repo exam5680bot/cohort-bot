@@ -39,6 +39,11 @@ class Config:
     token: str = ""
     admin_ids: tuple[int, ...] = ()
     db_path: str = "data/bot.sqlite3"
+    db_url: str = ""
+    db_token: str = ""
+    mode: str = "polling"
+    webhook_secret: str = ""
+    cron_secret: str = ""
     storage_dir: str = "data/tmp"
     timezone: str = "Africa/Cairo"
     health_port: int | None = None
@@ -58,6 +63,11 @@ class Config:
             token=env.get("BOT_TOKEN", "").strip(),
             admin_ids=_parse_admin_ids(env.get("ADMIN_IDS", "")),
             db_path=env.get("DB_PATH", "data/bot.sqlite3").strip(),
+            db_url=env.get("DB_URL", "").strip(),
+            db_token=env.get("DB_TOKEN", "").strip(),
+            mode=(env.get("BOT_MODE", "polling").strip().lower() or "polling"),
+            webhook_secret=env.get("WEBHOOK_SECRET", "").strip(),
+            cron_secret=env.get("CRON_SECRET", "").strip(),
             storage_dir=env.get("STORAGE_DIR", "data/tmp").strip(),
             timezone=env.get("BOT_TIMEZONE", "Africa/Cairo").strip() or "Africa/Cairo",
             health_port=int(port) if port.isdigit() else None,

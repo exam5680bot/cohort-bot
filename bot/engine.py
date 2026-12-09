@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import random
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import backup as backup_mod
@@ -23,6 +24,45 @@ from .quiz_parser import ParsedQuiz, QuizParseError, format_quiz_preview, parse_
 
 AR_LETTERS = "أبجدهوزحطيكلمنسعفصقرشتثخذضظغ"
 MAX_TEXT = 3900
+
+
+def _encode_session_data(data: dict | str) -> str:
+    """بيحوّل بيانات الجلسة لنص JSON (فيه Doc كمان)."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data or "{}")
+        except ValueError:
+            data = {}
+    safe = {}
+    for key, value in (data or {}).items():
+        if isinstance(value, Doc):
+            safe[key] = {"__doc__": asdict(value)}
+        elif isinstance(value, dict):
+            safe[key] = {
+                k: ({"__doc__": asdict(v)} if isinstance(v, Doc) else v) for k, v in value.items()
+            }
+        else:
+            safe[key] = value
+    return json.dumps(safe, ensure_ascii=False, default=str)
+
+
+def _decode_session_data(payload: object) -> dict:
+    """بيرجّع بيانات الجلسة زي ما كانت (Doc بدل القاموس)."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload or "{}")
+        except ValueError:
+            payload = {}
+    if not isinstance(payload, dict):
+        return {}
+    out = {}
+    for key, value in payload.items():
+        if isinstance(value, dict) and "__doc__" in value:
+            raw = value.get("__doc__") or {}
+            out[key] = Doc(**{k: raw.get(k) for k in Doc.__dataclass_fields__ if k in raw})
+        else:
+            out[key] = value
+    return out
 
 
 def esc(text: object) -> str:
@@ -133,6 +173,7 @@ class BotEngine:
         self.storage_dir = Path(storage_dir)
         self.timezone = timezone
         self.sessions: dict[int, Session] = {}
+        self._loaded_session: tuple[str, str] | None = None
         self.rng = rng or random.Random()
         self.backup_keep = max(1, int(backup_keep))
         # المشرف اللي اتعمل تلقائياً (أول واحد يكلّم البوت لما ADMIN_IDS فاضية)
@@ -203,6 +244,46 @@ class BotEngine:
     # ------------------------------------------------------------------ entry
     def handle(self, inc: Incoming) -> list[Outgoing]:
         self._bootstrapped_now: int | None = None
+        # الجلسة بتتحمّل من قاعدة البيانات كل مرة: على السيرفرات بدون قرص
+        # كل تحديث ممكن يبقى عملية جديدة، فما ينفعش نعتمد على الذاكرة.
+        self._load_session(inc.user_id)
+        try:
+            return self._handle(inc)
+        finally:
+            self._persist_session(inc.user_id)
+
+    def _load_session(self, user_id: int) -> None:
+        self.sessions.clear()
+        self._loaded_session: tuple[str, str] | None = None
+        try:
+            row = self.db.get_session(user_id)
+        except Exception:  # noqa: BLE001 - لو الجلسات وقعت ما نوقفش البوت
+            row = None
+        if not row:
+            return
+        self.sessions[user_id] = Session(row["name"], _decode_session_data(row["data"]))
+        self._loaded_session = (row["name"], _encode_session_data(row["data"]))
+
+    def _persist_session(self, user_id: int) -> None:
+        session = self.sessions.get(user_id)
+        try:
+            if session is None:
+                if self._loaded_session is not None:
+                    self.db.delete_session(user_id)
+                self._loaded_session = None
+                return
+            payload = _encode_session_data(session.data)
+            current = (session.name, payload)
+            if current == self._loaded_session:
+                return
+            self.db.set_session(user_id, session.name, json.loads(payload))
+            self._loaded_session = current
+        except Exception:  # noqa: BLE001 - حفظ الجلسة ما ينفعش يمنع الرد
+            import logging
+
+            logging.getLogger(__name__).warning("مش قادر أحفظ الجلسة", exc_info=True)
+
+    def _handle(self, inc: Incoming) -> list[Outgoing]:
         user = self._register(inc)
         if inc.kind == "callback":
             outs = self._handle_callback(inc, user)
@@ -716,14 +797,20 @@ class BotEngine:
             return None
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
-        path = self.storage_dir / f"backup-{stamp}-{reason}.sqlite3"
-        self.db.snapshot(path)
+        if self.db.is_file_backed:
+            path = self.storage_dir / f"backup-{stamp}-{reason}.sqlite3"
+            self.db.snapshot(path)
+        else:
+            # قاعدة بيانات بعيدة (Turso): نسخة محمولة JSON.
+            path = self.storage_dir / f"backup-{stamp}-{reason}.json"
+            backup_mod.write_dump(self.db, path)
         self._rotate_backups()
         return path
 
     def _rotate_backups(self) -> None:
         files = sorted(
-            self.storage_dir.glob("backup-*.sqlite3"),
+            list(self.storage_dir.glob("backup-*.sqlite3"))
+            + list(self.storage_dir.glob("backup-*.json")),
             key=lambda item: item.stat().st_mtime,
             reverse=True,
         )
@@ -756,7 +843,7 @@ class BotEngine:
             marker.write_text(digest, encoding="utf-8")
         except OSError:
             pass
-        info = backup_mod.inspect_backup(path)
+        info = self._inspect_backup_file(path)
         caption = (
             f"💾 <b>نسخة احتياطية</b> — {esc(self._backup_label(reason))}\n"
             f"{info.summary_ar()}\n\n"
@@ -777,23 +864,52 @@ class BotEngine:
         """بتتنادى من مؤقت في البوت (كل ساعة). مش بتبعت نسخة مكررة من غير تغيير."""
         return self._backup_outs("auto")
 
+    def _inspect_backup_file(self, path: Path) -> backup_mod.BackupInfo:
+        if path.suffix == ".json":
+            return backup_mod.inspect_dump(path.read_text(encoding="utf-8"))
+        return backup_mod.inspect_backup(path)
+
     def _start_restore(self, inc: Incoming, user: dict, doc: Doc) -> list[Outgoing]:
         if not is_admin(user):
             return [self._out(inc, "استرجاع النسخ الاحتياطية للمشرفين بس.")]
-        if not doc.local_path:
+        payload = None
+        legacy_path = None
+        if doc.local_path and self.db.is_file_backed and not (doc.text and backup_mod.looks_like_dump(doc.text)):
+            # الوضع المحلي/الدوكر زي الأول: استبدال ملف قاعدة البيانات.
+            try:
+                info = backup_mod.inspect_backup(doc.local_path)
+            except backup_mod.BackupError as exc:
+                return [self._out(inc, f"❌ مش هسترجع الملف ده:\n{esc(exc)}")]
+            legacy_path = doc.local_path
+        elif doc.text and backup_mod.looks_like_dump(doc.text):
+            payload = doc.text
+        elif doc.local_path:
+            try:
+                payload = backup_mod.dump_from_sqlite_file(doc.local_path)
+            except backup_mod.BackupError as exc:
+                return [self._out(inc, f"❌ مش هسترجع الملف ده:\n{esc(exc)}")]
+        if payload:
+            try:
+                info = backup_mod.inspect_dump(payload)
+            except backup_mod.BackupError as exc:
+                return [self._out(inc, f"❌ مش هسترجع الملف ده:\n{esc(exc)}")]
+        if not payload and not legacy_path:
             return [
                 self._out(
                     inc,
-                    "مش قادر أنزّل الملف من تيليجرام. جرّب تبعته تاني، أو اتأكد إن حجمه أقل من ٢٠ ميجا.",
+                    "مش قادر أنزّل الملف من تيليجرام أو أقراه كنسخة احتياطية. جرّب تبعته تاني "
+                    "زي ما وصلك من البوت (ملف <code>.json</code> أو <code>.sqlite3</code>) "
+                    "من غير ما تفتحه أو تعدّله، واتأكد إن حجمه أقل من ٢٠ ميجا.",
                 )
             ]
-        try:
-            info = backup_mod.inspect_backup(doc.local_path)
-        except backup_mod.BackupError as exc:
-            return [self._out(inc, f"❌ مش هسترجع الملف ده:\n{esc(exc)}")]
-        self.sessions[inc.user_id] = Session(
-            "restore_confirm", {"path": doc.local_path, "info": info}
-        )
+        if payload:
+            # الملف بيتحفظ في قاعدة البيانات نفسها، عشان يفضل موجود لو التأكيد جه في طلب تاني.
+            self.db.save_pending_restore(inc.user_id, payload)
+            self.sessions[inc.user_id] = Session("restore_confirm", {})
+        else:
+            self.sessions[inc.user_id] = Session(
+                "restore_confirm", {"path": legacy_path, "info": info}
+            )
         current = self.db.counts()
         text = (
             bold("♻️ استرجاع نسخة احتياطية") + "\n\n"
@@ -819,15 +935,30 @@ class BotEngine:
                     [[Button("🏠 القائمة", "menu:main")]],
                 )
             ]
-        candidate = session.data["path"]
+        payload = self.db.load_pending_restore(inc.user_id)
+        legacy_path = session.data.get("path") if isinstance(session.data, dict) else None
+        if not payload and not legacy_path:
+            return [
+                self._out(
+                    inc,
+                    "مفيش استرجاع مستني التأكيد. ابعته ملف النسخة تاني.",
+                    [[Button("🏠 القائمة", "menu:main")]],
+                )
+            ]
         try:
-            safety, info = backup_mod.apply_backup(
-                self.db, candidate, self.storage_dir, self.clock()
-            )
+            if legacy_path:
+                safety, info = backup_mod.apply_backup(
+                    self.db, legacy_path, self.storage_dir, self.clock()
+                )
+            else:
+                safety, info = backup_mod.apply_dump(
+                    self.db, payload, self.storage_dir, self.clock()
+                )
         except backup_mod.BackupError as exc:
             return [self._out(inc, f"❌ مش هسترجع الملف ده:\n{esc(exc)}")]
         except Exception as exc:  # noqa: BLE001 - الاسترجاع ما ينفعش يسقط البوت
             return [self._out(inc, f"❌ حصلت مشكلة وأنا برجّع النسخة: {esc(exc)}")]
+        self.db.clear_pending_restore(inc.user_id)
         self.sessions.clear()
         counts = self.db.counts()
         text = (
@@ -927,6 +1058,9 @@ class BotEngine:
         assert doc is not None
         name = (doc.file_name or "").lower()
         if name.endswith((".sqlite3", ".sqlite", ".db")):
+            return self._start_restore(inc, user, doc)
+        if doc.text and backup_mod.looks_like_dump(doc.text):
+            # ملف نسخة احتياطية بصيغة JSON (نسخ السيرفر بدون قرص).
             return self._start_restore(inc, user, doc)
         session = self.sessions.get(inc.user_id)
         if is_admin(user) and session is not None and session.name in ("quiz_new", "quiz_edit"):
