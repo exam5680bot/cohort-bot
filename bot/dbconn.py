@@ -24,9 +24,15 @@ class RemoteError(RuntimeError):
 class Cursor:
     """نفس الشكل اللي الكود مستنيه من مؤشر sqlite3."""
 
-    def __init__(self, rows: list[dict] | None = None, lastrowid: int | None = None) -> None:
+    def __init__(
+        self,
+        rows: list[dict] | None = None,
+        lastrowid: int | None = None,
+        rowcount: int = -1,
+    ) -> None:
         self._rows = rows or []
         self.lastrowid = lastrowid
+        self.rowcount = rowcount
 
     def fetchone(self) -> dict | None:
         return self._rows[0] if self._rows else None
@@ -135,7 +141,9 @@ class TursoConn:
         ]
         last = result.get("last_insert_rowid")
         lastrowid = int(last) if last not in (None, "", "0") else (0 if last == "0" else None)
-        return Cursor(rows, lastrowid=lastrowid)
+        affected = result.get("affected_row_count")
+        rowcount = int(affected) if affected is not None else -1
+        return Cursor(rows, lastrowid=lastrowid, rowcount=rowcount)
 
     def executemany(self, sql: str, rows: list[tuple]) -> None:
         """إدخال دفعة في طلب واحد (مهم للاسترجاع عشان ما نعملش آلاف الطلبات)."""
