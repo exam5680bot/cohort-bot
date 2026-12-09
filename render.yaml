@@ -1,0 +1,21 @@
+# نشر بضغطة واحدة على Render (Blueprint).
+# ملاحظة: الخطة المجانية مالهاش ديسك دائم، فقاعدة البيانات بتضيع مع كل نشر جديد.
+# استخدم /backup قبل أي نشر، أو ارفع لخطة بديسك وحدد DB_PATH=/var/data/bot.sqlite3
+services:
+  - type: web
+    name: cohort-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DB_PATH
+        value: /data/bot.sqlite3
+      - key: STORAGE_DIR
+        value: /data/tmp
+      - key: BOT_TIMEZONE
+        value: Africa/Cairo
